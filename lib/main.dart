@@ -31,7 +31,6 @@ class FullArchClipper extends CustomClipper<Path> {
     double w = size.width; double h = size.height;
     Path path = Path();
     path.moveTo(w/2,0);
-    // यहाँ कर्व के पॉइंट्स को पुराने शेप में ही रखा गया है, बस ऊंचाई को एडजस्ट किया है
     path.cubicTo(w*0.65, h*0.075, w, h*0.168, w, h*0.28);
     path.lineTo(w,h); path.lineTo(0,h); path.lineTo(0,h*0.28);
     path.cubicTo(0, h*0.168, w*0.35, h*0.075, w/2, 0);
@@ -56,12 +55,11 @@ class FullArchPainter extends CustomPainter {
   }
   @override bool shouldRepaint(covariant CustomPainter old) => false;
 }
-
 class HomeScreen extends StatefulWidget { @override _HomeScreenState createState()=>_HomeScreenState(); }
 
 class _HomeScreenState extends State<HomeScreen> {
   late HijriCalendar todayHijri;
-  List<Map<String,dynamic>> fatihaList=[];
+  List> fatihaList=[];
   bool showFatihaList = false;
   List<String> hMonths=["", "MUHARRAM","SAFAR","RABI-UL-AWWAL","RABI-UL-AAKHAR","JAMADIL AWAL","JAMADIL AAKHAR","RAJJAB","SHABAN","RAMZAN","SHAWWAL","ZIL-QAD","ZIL-HAJJ"];
   
@@ -78,9 +76,14 @@ class _HomeScreenState extends State<HomeScreen> {
   @override void initState(){
     super.initState();
     todayHijri = getIslamicDate();
-    _checkAndAskPermission();
     loadManualOrAutoLocation();
-    loadData();
+    _initPermissionsAndData();
+  }
+
+  Future<void> _initPermissionsAndData() async {
+    await loadData();
+    await _checkAndAskPermission();
+    await rescheduleAllNotifications();
   }
 
   String format12(DateTime dt){
@@ -91,10 +94,17 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _checkAndAskPermission() async {
-    LocationPermission perm = await Geolocator.checkPermission();
-    if (perm == LocationPermission.denied) {
-      await Geolocator.requestPermission();
-    }
+    try {
+      LocationPermission perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied) {
+        await Geolocator.requestPermission();
+      }
+    } catch (_) {}
+    try {
+      final androidPlugin = flutterLocalNotificationsPlugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      await androidPlugin?.requestNotificationsPermission();
+      await androidPlugin?.requestExactAlarmsPermission();
+    } catch (_) {}
   }
 
   Future<void> loadManualOrAutoLocation() async {
@@ -146,6 +156,7 @@ class _HomeScreenState extends State<HomeScreen> {
         maghribRange = format12(prayerTimes.maghrib) + " - " + format12(prayerTimes.isha);
         ishaRange = format12(prayerTimes.isha) + " - " + format12(prayerTimes.fajr.add(Duration(days:1)));
         todayHijri = getIslamicDate();
+        sortFatihaList();
       });
     }catch(e){}
   }
@@ -167,7 +178,6 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     }catch(e){} return hijri;
   }
-
     Future<void> _showManualLocationDialog() async {
     final cityController = TextEditingController();
     final latController = TextEditingController();
@@ -285,7 +295,112 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> loadData() async { SharedPreferences prefs=await SharedPreferences.getInstance(); if(prefs.containsKey('fatiha_list')){ setState(()=>fatihaList=List<Map<String,dynamic>>.from(json.decode(prefs.getString('fatiha_list')!))); } }
+  void sortFatihaList() {
+    fatihaList.sort((a, b) {
+      int daysA = daysRemain(a['iDay'], a['iMonth']);
+      int daysB = daysRemain(b['iDay'], b['iMonth']);
+      return daysA.compareTo(daysB);
+    });
+  }
+
+  Future<void> scheduleNotificationsForItem(Map<String, dynamic> item) async {
+    try {
+      int baseId = ((item['id'] is int ? item['id'] : 1000) as int).abs() % 100000;
+      String name = item['name'].toString();
+      int selDay = item['iDay'];
+      int selMonth = item['iMonth'];
+      int remain = daysRemain(selDay, selMonth);
+      final now = tz.TZDateTime.now(tz.local);
+
+      const AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
+        'fatiha_reminder_channel_v2',
+        'Fatiha Reminders',
+        channelDescription: 'Fatiha aur Urs ke notification reminders',
+        importance: Importance.max,
+        priority: Priority.high,
+        playSound: true,
+        enableVibration: true,
+      );
+      const NotificationDetails notifDetails = NotificationDetails(android: androidDetails);
+
+      List<int> offsets = [7, 1, 0];
+      for (int i = 0; i < offsets.length; i++) {
+        int off = offsets[i];
+        if (remain >= off) {
+          int daysUntilAlert = remain - off;
+          tz.TZDateTime when = tz.TZDateTime(tz.local, now.year, now.month, now.day, 8, 0).add(Duration(days: daysUntilAlert));
+          if (when.isBefore(now)) {
+            if (daysUntilAlert == 0) {
+              when = now.add(const Duration(minutes: 1));
+            } else {
+              continue;
+            }
+          }
+
+          String title;
+          String body;
+          if (off == 7) {
+            title = "$name ki Fatiha (1 Hafte Baad)";
+            body = "1 hafte baad $name ki Fatiha hai ($selDay ${hMonths[selMonth]})";
+          } else if (off == 1) {
+            title = "$name ki Fatiha (Kal Hai)";
+            body = "Kal $name ki Fatiha hai ($selDay ${hMonths[selMonth]})";
+          } else {
+            title = "Aaj $name ki Fatiha Hai";
+            body = "Aaj $selDay ${hMonths[selMonth]} ko $name ki Fatiha hai";
+          }
+
+          try {
+            await flutterLocalNotificationsPlugin.zonedSchedule(
+              baseId * 10 + i,
+              title,
+              body,
+              when,
+              notifDetails,
+              androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+              uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+            );
+          } catch (_) {
+            await flutterLocalNotificationsPlugin.zonedSchedule(
+              baseId * 10 + i,
+              title,
+              body,
+              when,
+              notifDetails,
+              androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+              uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+            );
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> cancelNotificationsForItem(Map<String, dynamic> item) async {
+    try {
+      int baseId = ((item['id'] is int ? item['id'] : 1000) as int).abs() % 100000;
+      for (int i = 0; i < 3; i++) {
+        await flutterLocalNotificationsPlugin.cancel(baseId * 10 + i);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> rescheduleAllNotifications() async {
+    for (var item in fatihaList) {
+      await scheduleNotificationsForItem(item);
+    }
+  }
+
+  Future<void> loadData() async {
+    SharedPreferences prefs = await SharedPreferences.getInstance();
+    if (prefs.containsKey('fatiha_list')) {
+      setState(() {
+        fatihaList = List>.from(json.decode(prefs.getString('fatiha_list')!));
+        sortFatihaList();
+      });
+    }
+  }
+
   Future<void> saveData() async { SharedPreferences prefs=await SharedPreferences.getInstance(); prefs.setString('fatiha_list', json.encode(fatihaList)); }
   int daysRemain(int tDay, int tMonth){ int todayTotal=(todayHijri.hMonth-1)*30 + todayHijri.hDay; int targetTotal=(tMonth-1)*30 + tDay; int diff=targetTotal - todayTotal; if(diff<0) diff+=360; return diff; }
   Color getColor(int days){ if(days<=7) return Color(0xFFD32F2F); if(days<=60) return Color(0xFFE65100); return Color(0xFF0F4D24); }
@@ -311,8 +426,12 @@ class _HomeScreenState extends State<HomeScreen> {
         File file = File(result.files.single.path!);
         String content = await file.readAsString();
         List data = json.decode(content);
-        setState(()=>fatihaList = List<Map<String,dynamic>>.from(data));
+        setState((){
+          fatihaList = List>.from(data);
+          sortFatihaList();
+        });
         await saveData();
+        await rescheduleAllNotifications();
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("${data.length} Fatiha Restore Ho Gayi")));
       }
     }catch(e){
@@ -326,18 +445,17 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> importList() async {
-    try{ FilePickerResult? result = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['json']); if(result != null){ File file = File(result.files.single.path!); String content = await file.readAsString(); List data = json.decode(content); setState(()=>fatihaList = List<Map<String,dynamic>>.from(data)); await saveData(); ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("${data.length} Fatiha Import hui"))); } }catch(e){ ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Import Failed: $e"))); }
+    try{ FilePickerResult? result = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['json']); if(result != null){ File file = File(result.files.single.path!); String content = await file.readAsString(); List data = json.decode(content); setState((){ fatihaList = List>.from(data); sortFatihaList(); }); await saveData(); await rescheduleAllNotifications(); ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("${data.length} Fatiha Import hui"))); } }catch(e){ ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Import Failed: $e"))); }
   }
   
   Future<void> addFatihaDialog() async {
     TextEditingController nameCtrl=TextEditingController(); int selDay=todayHijri.hDay; int selMonth=todayHijri.hMonth;
-    await showDialog(context: context, builder: (ctx){ return StatefulBuilder(builder: (ctx2, setD){ return AlertDialog(title: Text('ADD FATIHA', style: TextStyle(color: Color(0xFF0F4D24), fontWeight: FontWeight.bold, fontSize: 14)), content: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: nameCtrl, decoration: InputDecoration(labelText: 'add name here', border: OutlineInputBorder())), SizedBox(height: 12), Row(children: [Expanded(child: DropdownButtonFormField<int>(value: selDay, decoration: InputDecoration(labelText: 'Day'), items: List.generate(30, (i)=>DropdownMenuItem(value: i+1, child: Text("${i+1}"))), onChanged: (v)=>setD(()=>selDay=v!))), SizedBox(width: 8), Expanded(flex: 2, child: DropdownButtonFormField<int>(value: selMonth, decoration: InputDecoration(labelText: 'Month'), items: List.generate(12, (i)=>DropdownMenuItem(value: i+1, child: Text(hMonths[i+1], style: TextStyle(fontSize: 10)))), onChanged: (v)=>setD(()=>selMonth=v!)))])]), actions: [TextButton(onPressed: ()=>Navigator.pop(ctx), child: Text('Cancel')), ElevatedButton(style: ElevatedButton.styleFrom(backgroundColor: Color(0xFF0F4D24)), onPressed: () async { if(nameCtrl.text.trim().isEmpty) return; int id=DateTime.now().millisecondsSinceEpoch.remainder(100000); Map<String,dynamic> item={'id':id, 'name':nameCtrl.text.trim(), 'iDay':selDay, 'iMonth':selMonth}; int remain=daysRemain(selDay, selMonth); for(int i=0;i<3;i++){ int off=[7,1,0][i]; if(remain>=off){ var when=tz.TZDateTime.now(tz.local).add(Duration(days: remain-off, hours: 8)); await flutterLocalNotificationsPlugin.zonedSchedule(id*10+i, item['name'] + " ki Fatiha", "${selDay} ${hMonths[selMonth]}", when, const NotificationDetails(android: AndroidNotificationDetails('fatiha_channel','Fatiha', importance: Importance.high)), androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle, uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime); } } setState(()=>fatihaList.add(item)); await saveData(); Navigator.pop(ctx); }, child: Text('Save', style: TextStyle(color: Colors.white)))], ); }); });
+    await showDialog(context: context, builder: (ctx){ return StatefulBuilder(builder: (ctx2, setD){ return AlertDialog(title: Text('ADD FATIHA', style: TextStyle(color: Color(0xFF0F4D24), fontWeight: FontWeight.bold, fontSize: 14)), content: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: nameCtrl, decoration: InputDecoration(labelText: 'add name here', border: OutlineInputBorder())), SizedBox(height: 12), Row(children: [Expanded(child: DropdownButtonFormField<int>(value: selDay, decoration: InputDecoration(labelText: 'Day'), items: List.generate(30, (i)=>DropdownMenuItem(value: i+1, child: Text("${i+1}"))), onChanged: (v)=>setD(()=>selDay=v!))), SizedBox(width: 8), Expanded(flex: 2, child: DropdownButtonFormField<int>(value: selMonth, decoration: InputDecoration(labelText: 'Month'), items: List.generate(12, (i)=>DropdownMenuItem(value: i+1, child: Text(hMonths[i+1], style: TextStyle(fontSize: 10)))), onChanged: (v)=>setD(()=>selMonth=v!)))])]), actions: [TextButton(onPressed: ()=>Navigator.pop(ctx), child: Text('Cancel')), ElevatedButton(style: ElevatedButton.styleFrom(backgroundColor: Color(0xFF0F4D24)), onPressed: () async { if(nameCtrl.text.trim().isEmpty) return; int id=DateTime.now().millisecondsSinceEpoch.remainder(100000); Map<String,dynamic> item={'id':id, 'name':nameCtrl.text.trim(), 'iDay':selDay, 'iMonth':selMonth}; await scheduleNotificationsForItem(item); setState((){ fatihaList.add(item); sortFatihaList(); }); await saveData(); Navigator.pop(ctx); }, child: Text('Save', style: TextStyle(color: Colors.white)))], ); }); });
   }
-
     @override Widget build(BuildContext context){
     double sw = MediaQuery.of(context).size.width; double sh = MediaQuery.of(context).size.height;
     return Scaffold(
-      extendBodyBehindAppBar: true, // नया कोड: यह डोम को ऊपर मेनू बार के पीछे तक खिसका देगा
+      extendBodyBehindAppBar: true,
       backgroundColor: Color(0xFFF2F7F2),
       appBar: AppBar(backgroundColor: Colors.transparent, elevation: 0, leading: Builder(builder: (ctx) => IconButton(icon: Icon(Icons.menu, color: Color(0xFF0F4D24), size: 28), onPressed: ()=>Scaffold.of(ctx).openDrawer()))),
       drawer: Drawer(child: ListView(padding: EdgeInsets.zero, children: [
@@ -411,8 +529,8 @@ class _HomeScreenState extends State<HomeScreen> {
           Spacer(), 
           Padding(padding: EdgeInsets.fromLTRB(12, 0, 12, 22), child: Row(children: [Expanded(child: SizedBox(height: 50, child: ElevatedButton(onPressed: addFatihaDialog, style: ElevatedButton.styleFrom(backgroundColor: Color(0xFF0F4D24), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))), child: Text("+ Add Fatiha", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold))))), SizedBox(width: 10), Expanded(child: SizedBox(height: 50, child: ElevatedButton(onPressed: addFatihaDialog, style: ElevatedButton.styleFrom(backgroundColor: Colors.white, side: BorderSide(color: Color(0xFF0F4D24), width: 2), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))), child: Text("+ Add Urs", style: TextStyle(color: Color(0xFF0F4D24), fontWeight: FontWeight.bold))))), ])), 
         ])), ))),
-        Container(color: Colors.white, margin: EdgeInsets.fromLTRB(0,8,0,0), padding: EdgeInsets.symmetric(horizontal: 8, vertical: 2), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Row(children: [Text('MY FATIHA LIST (${fatihaList.length})', style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0F4D24), fontSize: 11)), SizedBox(width: 6), Switch(value: showFatihaList, activeColor: Color(0xFF0F4D24), onChanged: (v){ setState(()=>showFatihaList=v); }), Text(showFatihaList ? 'ON' : 'OFF', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: showFatihaList ? Color(0xFF0F4D24) : Colors.grey))]), Row(children: [IconButton(icon: Icon(Icons.download, color: Color(0xFF0F4D24), size: 20), onPressed: importList), IconButton(icon: Icon(Icons.share, color: Color(0xFF0F4D24), size: 20), onPressed: shareFullList)])])),
-        AnimatedContainer(duration: Duration(milliseconds: 300), height: showFatihaList ? 300 : 0, child: showFatihaList ? Container(margin: EdgeInsets.fromLTRB(0,0,0,0), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Color(0xFF0F4D24))), child: fatihaList.isEmpty ? Center(child: Text('No Fatiha')) : ListView.builder(itemCount: fatihaList.length, itemBuilder: (c,i){ var r=fatihaList[i]; int days=daysRemain(r['iDay'], r['iMonth']); return ListTile(dense: true, title: Text("${r['name']} - ${r['iDay']} ${hMonths[r['iMonth']]}", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: getColor(days))), subtitle: Text("-> $days days remain", style: TextStyle(fontSize: 11)), trailing: IconButton(icon: Icon(Icons.delete, size: 18), onPressed: () async { setState(()=>fatihaList.removeAt(i)); await saveData(); })); })) : SizedBox.shrink()),
+        Container(color: Colors.white, margin: EdgeInsets.fromLTRB(0,8,0,0), padding: EdgeInsets.symmetric(horizontal: 8, vertical: 2), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Row(children: [Text('MY FATIHA LIST (${fatihaList.length})', style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0F4D24), fontSize: 11)), SizedBox(width: 6), Switch(value: showFatihaList, activeColor: Color(0xFF0F4D24), onChanged: (v){ setState((){ sortFatihaList(); showFatihaList=v; }); }), Text(showFatihaList ? 'ON' : 'OFF', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: showFatihaList ? Color(0xFF0F4D24) : Colors.grey))]), Row(children: [IconButton(icon: Icon(Icons.download, color: Color(0xFF0F4D24), size: 20), onPressed: importList), IconButton(icon: Icon(Icons.share, color: Color(0xFF0F4D24), size: 20), onPressed: shareFullList)])])),
+        AnimatedContainer(duration: Duration(milliseconds: 300), height: showFatihaList ? 300 : 0, child: showFatihaList ? Container(margin: EdgeInsets.fromLTRB(0,0,0,0), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Color(0xFF0F4D24))), child: fatihaList.isEmpty ? Center(child: Text('No Fatiha')) : ListView.builder(itemCount: fatihaList.length, itemBuilder: (c,i){ var r=fatihaList[i]; int days=daysRemain(r['iDay'], r['iMonth']); return ListTile(dense: true, title: Text("${r['name']} - ${r['iDay']} ${hMonths[r['iMonth']]}", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: getColor(days))), subtitle: Text("-> $days days remain", style: TextStyle(fontSize: 11)), trailing: IconButton(icon: Icon(Icons.delete, size: 18), onPressed: () async { await cancelNotificationsForItem(r); setState(()=>fatihaList.removeAt(i)); await saveData(); })); })) : SizedBox.shrink()),
       ]))),
     );
   }
