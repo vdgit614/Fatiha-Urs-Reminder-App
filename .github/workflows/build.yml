@@ -30,7 +30,7 @@ jobs:
           t = re.sub(r"ext\.kotlin_version = '.*?'", "ext.kotlin_version = '1.9.22'", t)
           p.write_text(t)
 
-          # 2. android/app/build.gradle - REAL duplicate fix
+          # 2. android/app/build.gradle - REAL duplicate fix + disable R8 shrink for notifications
           p2 = pathlib.Path('android/app/build.gradle')
           t2 = p2.read_text()
           
@@ -43,17 +43,44 @@ jobs:
           if 'checkReleaseBuilds' not in t2:
               t2 = t2.replace('android {', "android {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }")
 
+          if 'minifyEnabled false' not in t2:
+              t2 = re.sub(r'(release\s*\{)', r'\1\n            minifyEnabled false\n            shrinkResources false', t2, count=1)
+
           p2.write_text(t2)
           
-          # 3. AndroidManifest.xml - Add Location Permissions
+          # 3. AndroidManifest.xml - Add Location + Notification Permissions and Receivers
           p3 = pathlib.Path('android/app/src/main/AndroidManifest.xml')
           t3 = p3.read_text()
-          if 'ACCESS_FINE_LOCATION' not in t3:
-              permissions = '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n'
-              t3 = t3.replace('<manifest xmlns:android="http://schemas.android.com/apk/res/android">', '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    ' + permissions)
-              p3.write_text(t3)
 
-          print("Fixed duplicate, kotlin, lint, and added location permissions")
+          permissions = (
+              '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n'
+              '    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n'
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
+              '    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />\n'
+              '    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />\n'
+              '    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n'
+              '    <uses-permission android:name="android.permission.VIBRATE" />\n'
+          )
+          if 'ACCESS_FINE_LOCATION' not in t3:
+              t3 = t3.replace('<manifest xmlns:android="http://schemas.android.com/apk/res/android">', '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    ' + permissions)
+
+          receivers = (
+              '\n        <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />\n'
+              '        <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">\n'
+              '            <intent-filter>\n'
+              '                <action android:name="android.intent.action.BOOT_COMPLETED"/>\n'
+              '                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>\n'
+              '                <action android:name="android.intent.action.QUICKBOOT_POWERON" />\n'
+              '                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>\n'
+              '            </intent-filter>\n'
+              '        </receiver>\n    '
+          )
+          if 'ScheduledNotificationReceiver' not in t3:
+              t3 = t3.replace('</application>', receivers + '</application>')
+
+          p3.write_text(t3)
+
+          print("Fixed duplicate, kotlin, lint, R8, permissions, and notification receivers")
           PY
 
       - name: Get Packages
